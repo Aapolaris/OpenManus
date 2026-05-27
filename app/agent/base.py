@@ -8,6 +8,9 @@ from app.llm import LLM
 from app.logger import logger
 from app.sandbox.client import SANDBOX_CLIENT
 from app.schema import ROLE_TYPE, AgentState, Memory, Message
+from app.memory.archiver import ConversationArchiver
+from app.memory.compressor import ContextCompressor
+from app.memory.notes import NotesManager
 
 
 class BaseAgent(BaseModel, ABC):
@@ -41,6 +44,17 @@ class BaseAgent(BaseModel, ABC):
     current_step: int = Field(default=0, description="Current step in execution")
 
     duplicate_threshold: int = 2
+
+    # Context engineering components
+    archiver: ConversationArchiver = Field(
+        default_factory=ConversationArchiver, description="Conversation archiver"
+    )
+    compressor: ContextCompressor = Field(
+        default_factory=ContextCompressor, description="Context compressor"
+    )
+    notes_manager: NotesManager = Field(
+        default_factory=NotesManager, description="Notes manager"
+    )
 
     class Config:
         arbitrary_types_allowed = True
@@ -144,6 +158,9 @@ class BaseAgent(BaseModel, ABC):
                 if self.is_stuck():
                     self.handle_stuck_state()
 
+                # Check and execute context compression
+                await self._check_and_compress()
+
                 results.append(f"Step {self.current_step}: {step_result}")
 
             if self.current_step >= self.max_steps:
@@ -194,3 +211,48 @@ class BaseAgent(BaseModel, ABC):
     def messages(self, value: List[Message]):
         """Set the list of messages in the agent's memory."""
         self.memory.messages = value
+
+    async def _check_and_compress(self) -> None:
+        """Check if context compression is needed and execute if threshold reached."""
+        # Check if compression threshold reached
+        if not self.compressor.should_compress(
+            self.memory.current_tokens,
+            self.memory.max_tokens
+        ):
+            return
+
+        # Avoid re-compressing too frequently
+        if (self.memory.last_compression_step > 0 and
+            self.current_step - self.memory.last_compression_step < 5):
+            logger.debug("Skipping compression - too recent")
+            return
+
+        logger.info(
+            f"Token usage at {self.memory.token_usage_ratio:.1%}, "
+            f"triggering compression"
+        )
+
+        try:
+            # Execute compression and get new messages
+            new_messages, summary, new_tokens = await self.compressor.compress(
+                messages=self.memory.messages,
+                llm=self.llm,
+                session_id=self.memory.session_id,
+                system_prompt=self.system_prompt,
+                notes_manager=self.notes_manager,
+                current_step=self.current_step
+            )
+
+            # Update memory with compression result
+            self.memory.messages = new_messages
+            self.memory.compressed_summary = summary
+            self.memory.last_compression_step = self.current_step
+            self.memory.current_tokens = new_tokens
+
+            logger.info(
+                f"Compression complete: {len(new_messages)} messages in context, "
+                f"summary length: {len(summary)} chars"
+            )
+
+        except Exception as e:
+            logger.error(f"Compression failed: {e}")

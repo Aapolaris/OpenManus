@@ -1,5 +1,7 @@
 from enum import Enum
 from typing import Any, List, Literal, Optional, Union
+import uuid
+import json
 
 from pydantic import BaseModel, Field
 
@@ -157,8 +159,38 @@ class Message(BaseModel):
 
 
 class Memory(BaseModel):
+    """Enhanced memory system with session tracking and compression support"""
+
+    # Core message storage
     messages: List[Message] = Field(default_factory=list)
     max_messages: int = Field(default=100)
+
+    # Session tracking
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4())[:8])
+
+    # Token management for compression
+    current_tokens: int = 0
+    max_tokens: int = 128000  # Default for GPT-4 class models
+    compression_threshold: float = 0.7  # 70% triggers compression
+
+    # Compression state
+    compressed_summary: Optional[str] = None
+    last_compression_step: int = 0
+
+    class Config:
+        arbitrary_types_allowed = True
+
+    @property
+    def token_usage_ratio(self) -> float:
+        """Current token usage as ratio of max_tokens"""
+        if self.max_tokens == 0:
+            return 0.0
+        return self.current_tokens / self.max_tokens
+
+    @property
+    def should_compress(self) -> bool:
+        """Check if compression threshold has been reached"""
+        return self.token_usage_ratio >= self.compression_threshold
 
     def add_message(self, message: Message) -> None:
         """Add a message to memory"""
@@ -185,3 +217,11 @@ class Memory(BaseModel):
     def to_dict_list(self) -> List[dict]:
         """Convert messages to list of dicts"""
         return [msg.to_dict() for msg in self.messages]
+
+    def to_json(self) -> str:
+        """Convert memory to JSON string"""
+        return json.dumps(self.to_dict_list(), ensure_ascii=False)
+
+    def update_token_count(self, tokens: int) -> None:
+        """Update current token count"""
+        self.current_tokens = tokens
